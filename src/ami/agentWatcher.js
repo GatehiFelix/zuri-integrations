@@ -3,7 +3,9 @@ import { pool, withTx } from "../db.js";
 import { enqueue } from "../queue.js";
 import { noteAnswered } from "../lib/answeredAgents.js";
 
-const TYPES = ["agent.queue.joined", "agent.queue.left", "agent.paused", "agent.unpaused"];
+const TYPES = ["agent.queue.joined", "agent.queue.left", "agent.paused", "agent.unpaused", "agent.status.changed"];
+const STATUS = { 0:"unavailable", 1:"free", 2:"in_call", 3:"busy", 4:"unavailable", 5:"unavailable", 6:"ringing", 7:"ringing", 8:"on_hold", 10:"in_call" };
+const status = (e) => e.status != null ? (STATUS[e.status] ?? "unknown") : null;
 const key = (q, l) => `${q}\u0000${l}`;
 // location looks like "Local/3602@from-queue/n" -> agent id "3602"
 const agentId = (loc) => loc.match(/\d+/)?.[0] ?? loc;
@@ -49,11 +51,11 @@ async function refreshEndpoints() {
 }
 
 async function loadCache() {
-  const [rows] = await pool.query("SELECT product_id, location, in_queue, paused, member_name FROM integration_agent_state");
+  const [rows] = await pool.query("SELECT product_id, location, in_queue, paused,status , member_name FROM integration_agent_state");
   const have = new Set();
   for (const r of rows) {
     if (r.member_name) names.set(key(r.product_id, r.location), r.member_name);
-    cache.set(key(r.product_id, r.location), { inQueue: !!r.in_queue, paused: !!r.paused });
+    cache.set(key(r.product_id, r.location), { inQueue: !!r.in_queue, paused: !!r.paused, status: status(r) });
     have.add(String(r.product_id));
   }
   bootstrap = new Set([...endpoints.keys()].filter((p) => !have.has(p)));
@@ -70,14 +72,19 @@ async function apply(queue, location, obs) {
   if (!ep) return;
   const k = key(queue, location);
   if (obs.name && names.get(k) !== obs.name) {
-  names.set(k, obs.name);
-  if (!DRY && cache.has(k))
-    await pool.query("UPDATE integration_agent_state SET member_name = ? WHERE product_id = ? AND location = ?",
-      [obs.name, queue, location]);
-}
+    names.set(k, obs.name);
+    if (!DRY && cache.has(k))
+      await pool.query("UPDATE integration_agent_state SET member_name = ? WHERE product_id = ? AND location = ?",
+        [obs.name, queue, location]);
+  }
   const prev = cache.get(k);
   if (!prev && !obs.inQueue) return;
-  if (prev && prev.inQueue === obs.inQueue && (!obs.inQueue || prev.paused === obs.paused)) return;
+
+  // STATUS: QueueMemberPause carries no status, so keep the previous one
+  const st = obs.inQueue ? (obs.status ?? prev?.status ?? null) : null;
+  const prevStatus = prev?.status ?? null;
+  const statusDiff = st !== prevStatus;
+  if (prev && prev.inQueue === obs.inQueue && (!obs.inQueue || prev.paused === obs.paused) && !statusDiff) return;
 
   const wasIn = prev?.inQueue ?? false;
   const wasPaused = prev?.paused ?? false;
@@ -85,15 +92,17 @@ async function apply(queue, location, obs) {
   if (obs.inQueue && !wasIn) type = "agent.queue.joined";
   else if (!obs.inQueue && wasIn) type = "agent.queue.left";
   else if (obs.inQueue && obs.paused !== wasPaused) type = obs.paused ? "agent.paused" : "agent.unpaused";
+  // STATUS: prevStatus null = backfill after the migration, persist silently
+  else if (obs.inQueue && statusDiff && prevStatus != null) type = "agent.status.changed";
   const silent = firstPass && bootstrap.has(queue);
 
-  if (silent) log("seed", `tenant=${queue}`, `agent=${agentId(location)}`, `inQueue=${obs.inQueue}`, `paused=${!!obs.paused}`);
+  if (silent) log("seed", `tenant=${queue}`, `agent=${agentId(location)}`, `inQueue=${obs.inQueue}`, `paused=${!!obs.paused}`, `status=${st}`);
 
   // DRY RUN: no DB writes, no outbox, no enqueue. Cache still advances so each change logs once.
   if (DRY) {
     if (type && !silent && ep.types.has(type))
-      noteEmitted(type, queue, location, "-", `reason=${obs.reason ?? "null"} name=${obs.name ?? "null"}`);
-    cache.set(k, { inQueue: obs.inQueue, paused: !!obs.paused });
+      noteEmitted(type, queue, location, "-", `reason=${obs.reason ?? "null"} name=${obs.name ?? "null"} status=${st} prev=${prevStatus}`);
+    cache.set(k, { inQueue: obs.inQueue, paused: !!obs.paused, status: st }); // STATUS
     return;
   }
 
@@ -105,17 +114,19 @@ async function apply(queue, location, obs) {
     const seq = Number(row?.seq ?? 0) + (type && !silent ? 1 : 0);
     await c.query(
       `INSERT INTO integration_agent_state
-         (product_id, location, member_name, in_queue, paused, pause_reason, seq, changed_at)
-       VALUES (?,?,?,?,?,?,?,?)
+         (product_id, location, member_name, in_queue, paused, status, pause_reason, seq, changed_at)
+       VALUES (?,?,?,?,?,?,?,?,?)
        ON DUPLICATE KEY UPDATE member_name=COALESCE(VALUES(member_name), member_name), in_queue=VALUES(in_queue),
-         paused=VALUES(paused), pause_reason=VALUES(pause_reason), seq=VALUES(seq), changed_at=VALUES(changed_at)`,
-      [queue, location, obs.name || null, obs.inQueue ? 1 : 0, obs.paused ? 1 : 0, obs.reason || null, seq, now]);
+         paused=VALUES(paused), status=VALUES(status), pause_reason=VALUES(pause_reason), seq=VALUES(seq), changed_at=VALUES(changed_at)`,
+      [queue, location, obs.name || null, obs.inQueue ? 1 : 0, obs.paused ? 1 : 0, st, obs.reason || null, seq, now]); // STATUS
     if (!type || silent || !ep.types.has(type)) return [];
     const eventId = `agent:${queue}:${location}:${seq}`;
     const payload = {
       event_id: eventId, type, tenant: queue,
       agent: { id: agentId(location), ...(ep.exposeName && obs.name ? { name: obs.name } : {}) },
       paused: !!obs.paused, reason: obs.reason || null,
+      status: st,                                                                   // STATUS
+      ...(type === "agent.status.changed" ? { previous_status: prevStatus } : {}),  // STATUS
       occurred_at: now.toISOString(), seq,
     };
     const [res] = await c.query(
@@ -125,7 +136,7 @@ async function apply(queue, location, obs) {
     else log("DUPLICATE (already in outbox, skipped)", eventId);
     return res.affectedRows === 1 ? [res.insertId] : [];
   });
-  cache.set(k, { inQueue: obs.inQueue, paused: !!obs.paused });
+  cache.set(k, { inQueue: obs.inQueue, paused: !!obs.paused, status: st }); // STATUS
   try { await enqueue(ids); } catch (e) { warn("enqueue failed (sweeper retries):", e.message); }
 }
 
@@ -158,15 +169,15 @@ function onEvent(e) {
       break;
     case "QueueMember": // QueueStatus replay
       seen.add(key(q, loc(e)));
-      serial(() => apply(q, loc(e), { inQueue: true, paused: paused(e), reason: reason(e), name: name(e) }));
+      serial(() => apply(q, loc(e), { inQueue: true, paused: paused(e), reason: reason(e), name: name(e), status: status(e) }));
       break;
     case "QueueMemberAdded":
     case "QueueMemberStatus":
     case "QueueMemberPause":
-      serial(() => apply(q, loc(e), { inQueue: true, paused: paused(e), reason: reason(e), name: name(e) }));
+      serial(() => apply(q, loc(e), { inQueue: true, paused: paused(e), reason: reason(e), name: name(e), status: status(e) }));
       break;
     case "QueueMemberRemoved":
-      serial(() => apply(q, loc(e), { inQueue: false, paused: false, name: name(e) }));
+      serial(() => apply(q, loc(e), { inQueue: false, paused: false, name: name(e), status: status(e) }));
       break;
     case "QueueStatusComplete":
       serial(async () => {

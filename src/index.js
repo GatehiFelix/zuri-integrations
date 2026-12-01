@@ -1,9 +1,9 @@
+import IORedis from "ioredis";
 import { config } from "./config.js";
 import { pool } from "./db.js";
 import { pollOnce } from "./poller.js";
 import { startDeliveryWorker, sweepOrphans } from "./worker.js";
 import { getQueue, closeRedis } from "./queue.js";
-import IORedis from "ioredis";
 import { startApi } from "./api/index.js";
 import { startAgentWatcher } from "./ami/agentWatcher.js";
 import { startCdrPoller } from "./cdrPoller.js";
