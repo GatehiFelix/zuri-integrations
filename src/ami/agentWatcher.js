@@ -2,6 +2,7 @@ import AsteriskManager from "asterisk-manager";
 import { pool, withTx } from "../db.js";
 import { enqueue } from "../queue.js";
 import { noteAnswered } from "../lib/answeredAgents.js";
+import { handleCallEvent } from "./callEvents.js";
 
 const TYPES = ["agent.queue.joined", "agent.queue.left", "agent.paused", "agent.unpaused", "agent.status.changed"];
 const STATUS = { 0:"unavailable", 1:"free", 2:"in_call", 3:"busy", 4:"unavailable", 5:"unavailable", 6:"ringing", 7:"ringing", 8:"on_hold", 10:"in_call" };
@@ -200,6 +201,7 @@ const reason = (e) => e.reason || e.pausedreason || null;
 const paused = (e) => e.paused === "1";
 
 function onEvent(src, e) {
+  handleCallEvent(src.id, e); // webphone call.inbound / agent.ringing / call.answered (ignores "main")
   const q = e.queue != null ? String(e.queue).trim() : null;
   const tenant = tenantOf(src, q);
 
@@ -218,7 +220,7 @@ function onEvent(src, e) {
     case "QueueParams": if (tenant) src.seenTenants.add(tenant); break;
     case "AgentConnect":
       // call.answered resolution (answeredAgents) is built for the main PBX only: mixing another PBX's
-      // AgentConnects into it could swap agents. Webphone call.answered will come from its own source later.
+      // AgentConnects into it could swap agents. Webphone call.answered is handled in callEvents.js.
       if (tenant && src.id === "main") {
         noteAnswered(tenant, loc(e), name(e));
         if (DEBUG) log("AgentConnect", `queue=${q}`, `iface=${loc(e)}`, `name=${name(e) ?? "-"}`);

@@ -1,24 +1,23 @@
 // src/cdrPoller.js
-// Outbound call events from asteriskcdrdb.cdr -> integration_outbox (event type call.outbound.completed).
+// Outbound call events from each PBX's cdr table -> integration_outbox (call.outbound.completed).
 //
-// - One query for all tenants; trunk (dstchannel) -> endpoint via integration_endpoints.cdr_trunks.
 // - cdr rows land at HANGUP but carry the START time in calldate, and only calldate is indexed, so we scan
-//   `calldate >= checkpoint - lookback`: a fast pass (short lookback, every few seconds) and a deep pass
-//   (long lookback, every couple of minutes) to catch long calls. Outbox event_id dedupes the overlap.
-// - All times are epoch seconds computed by the DB (UNIX_TIMESTAMP / FROM_UNIXTIME in the same session tz), so
-//   there is no timezone config here and no mixing of the PBX clock with the service clock.
+//   `calldate >= checkpoint - lookback`: a fast pass and a deep pass. Outbox event_id dedupes the overlap.
+// - Times are epoch seconds computed by the PBX's own DB, so there is no timezone config here.
+// - main (.250): tenant by trunk (integration_endpoints.cdr_trunks)
+// - webphone:    tenant by extension (integration_ext_map)
 import { pool, withTx } from "./db.js";
 import { enqueue } from "./queue.js";
+import { WP, wpPool, SKIP_WEBRTC } from "./lib/sources.js";
 
 const CDR_TABLE = process.env.CDR_TABLE || "asteriskcdrdb.cdr";
 const FAST_LOOKBACK = Number(process.env.CDR_FAST_LOOKBACK_SEC || 900); // 15 min
-const DEEP_LOOKBACK = Number(process.env.CDR_DEEP_LOOKBACK_SEC || 10800); // 3 h (calls longer than this are dropped)
+const DEEP_LOOKBACK = Number(process.env.CDR_DEEP_LOOKBACK_SEC || 10800); // 3 h (longer calls are dropped)
 const POLL_MS = Number(process.env.CDR_POLL_MS || 5000);
 const DEEP_MS = Number(process.env.CDR_DEEP_MS || 120000);
+const WP_PREFIXES = (process.env.WEBPHONE_DIAL_PREFIXES || "").split(",").map((s) => s.trim()).filter(Boolean);
 const MAX_ROWS = 5000;
 const TYPE = "call.outbound.completed";
-const CP = "outbound_cdr";
-const CP_FLOOR = "outbound_cdr_floor";
 
 const log = (...a) => console.log(new Date().toISOString(), "[cdr]", ...a);
 const warn = (...a) => console.error(new Date().toISOString(), "[cdr]", ...a);
@@ -36,24 +35,56 @@ function toE164(raw, cc) {
 }
 
 const trunkOf = (dstchannel) => /^[^/]+\/(.+?)-[0-9a-f]+$/i.exec(String(dstchannel || ""))?.[1]?.toLowerCase() ?? null;
-const dialedOf = (lastdata, dst) => /^[^/]+\/[^/]+\/([^,]+)/.exec(String(lastdata || ""))?.[1] ?? String(dst || "");
+// SIP/<trunk>/<number>  or  PJSIP/<number>@<trunk>
+const dialedOf = (lastdata, dst) =>
+  /^PJSIP\/([^@/,]+)@/.exec(String(lastdata || ""))?.[1] ??
+  /^[^/]+\/[^/]+\/([^,]+)/.exec(String(lastdata || ""))?.[1] ??
+  String(dst || "");
+// the webphone box still has the route prefix on the number (.250 is what strips it)
+const stripPrefix = (n) => {
+  const p = WP_PREFIXES.find((x) => n.startsWith(x) && /^(\+|0)/.test(n.slice(x.length)));
+  return p ? n.slice(p.length) : n;
+};
 const iso = (s) => new Date(Number(s) * 1000).toISOString();
 
 async function loadEndpoints() {
   const [rows] = await pool.query(
-    `SELECT product_id, default_country_code, event_types, expose_agent_name, cdr_trunks
-       FROM integration_endpoints
-      WHERE enabled = 1 AND cdr_trunks IS NOT NULL AND cdr_trunks <> ''`);
-  const byTrunk = new Map();
-  for (const e of rows) {
-    if (!e.event_types.split(",").map((s) => s.trim()).includes(TYPE)) continue;
-    for (const t of e.cdr_trunks.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)) {
-      if (byTrunk.has(t)) warn(`trunk "${t}" configured on more than one endpoint; keeping product ${byTrunk.get(t).product_id}`);
-      else byTrunk.set(t, e);
-    }
-  }
-  return byTrunk;
+    "SELECT product_id, default_country_code, event_types, expose_agent_name, cdr_trunks FROM integration_endpoints WHERE enabled = 1");
+  return rows.filter((e) => e.event_types.split(",").map((s) => s.trim()).includes(TYPE));
 }
+
+const SOURCES = [
+  {
+    id: "main", db: pool, table: CDR_TABLE, cp: "outbound_cdr", cpFloor: "outbound_cdr_floor",
+    ended: "UNIX_TIMESTAMP(actioned)", where: SKIP_WEBRTC,
+    async resolver(endpoints) {
+      const byTrunk = new Map();
+      for (const e of endpoints) {
+        for (const t of String(e.cdr_trunks || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+          if (byTrunk.has(t)) warn(`trunk "${t}" configured on more than one endpoint; keeping product ${byTrunk.get(t).product_id}`);
+          else byTrunk.set(t, e);
+        }
+      }
+      return byTrunk.size ? (r) => byTrunk.get(trunkOf(r.dstchannel)) : null;
+    },
+    eventId: (callId) => `outbound:${callId}`,
+    number: (n) => n,
+  },
+];
+
+if (wpPool) SOURCES.push({
+  id: WP, db: wpPool, table: "asteriskcdrdb.cdr", cp: "out_wp", cpFloor: "out_wp_floor",
+  ended: "UNIX_TIMESTAMP(calldate) + duration", // stock cdr table, no `actioned` column assumed
+  where: "AND dstchannel LIKE 'PJSIP/Webphone-%'",
+  async resolver(endpoints) {
+    const [map] = await pool.query("SELECT ext, product_id FROM integration_ext_map WHERE server_id = ?", [WP]);
+    const byProduct = new Map(endpoints.map((e) => [String(e.product_id), e]));
+    const byExt = new Map(map.map((m) => [String(m.ext), byProduct.get(String(m.product_id))]));
+    return byExt.size ? (r) => byExt.get(String(r.cnum)) : null;
+  },
+  eventId: (callId) => `outbound:${WP}:${callId}`,
+  number: stripPrefix,
+});
 
 async function getCp(name) {
   const [r] = await pool.query("SELECT last_id FROM integration_checkpoint WHERE name = ?", [name]);
@@ -61,24 +92,24 @@ async function getCp(name) {
 }
 
 // First run: start at the current end of cdr (no history to the client).
-async function ensureCheckpoints() {
-  let last = await getCp(CP);
-  let floor = await getCp(CP_FLOOR);
+async function ensureCheckpoints(src) {
+  let last = await getCp(src.cp);
+  let floor = await getCp(src.cpFloor);
   if (last === null || floor === null) {
-    const [[m]] = await pool.query(`SELECT COALESCE(UNIX_TIMESTAMP(MAX(calldate)), UNIX_TIMESTAMP()) AS m FROM ${CDR_TABLE}`);
+    const [[m]] = await src.db.query(`SELECT COALESCE(UNIX_TIMESTAMP(MAX(calldate)), UNIX_TIMESTAMP()) AS m FROM ${src.table}`);
     const start = Number(m.m);
-    await pool.query("INSERT IGNORE INTO integration_checkpoint (name, last_id) VALUES (?, ?), (?, ?)", [CP, start, CP_FLOOR, start]);
-    last = await getCp(CP);
-    floor = await getCp(CP_FLOOR);
-    log(`first run: checkpoint set to ${iso(start)}, no backfill`);
+    await pool.query("INSERT IGNORE INTO integration_checkpoint (name, last_id) VALUES (?, ?), (?, ?)", [src.cp, start, src.cpFloor, start]);
+    last = await getCp(src.cp);
+    floor = await getCp(src.cpFloor);
+    log(`${src.id} first run: checkpoint set to ${iso(start)}, no backfill`);
   }
   return { last, floor };
 }
 
-function buildEvent(r, ep) {
+function buildEvent(r, ep, src) {
   const callId = String(r.uniqueid);
-  const eventId = `outbound:${callId}`;
-  const raw = dialedOf(r.lastdata, r.dst);
+  const eventId = src.eventId(callId);
+  const raw = src.number(dialedOf(r.lastdata, r.dst));
   const started = Number(r.cd_ts);
   const dur = Number(r.duration), bill = Number(r.billsec);
   const answered = String(r.disposition).toUpperCase() === "ANSWERED";
@@ -96,27 +127,27 @@ function buildEvent(r, ep) {
   return { productId: ep.product_id, eventId, payload: JSON.stringify(payload) };
 }
 
-async function pass(lookbackSec) {
-  const byTrunk = await loadEndpoints();
-  if (!byTrunk.size) return { scanned: 0, queued: 0 };
-  const { last, floor } = await ensureCheckpoints();
+export async function pass(src, lookbackSec) {
+  const endpointFor = await src.resolver(await loadEndpoints());
+  if (!endpointFor) return { scanned: 0, queued: 0 };
+  const { last, floor } = await ensureCheckpoints(src);
   const from = Math.max(last - lookbackSec, floor);
 
-  const [rows] = await pool.query(
-    `SELECT uniqueid, UNIX_TIMESTAMP(calldate) AS cd_ts, UNIX_TIMESTAMP(actioned) AS ended_ts,
+  const [rows] = await src.db.query(
+    `SELECT uniqueid, UNIX_TIMESTAMP(calldate) AS cd_ts, ${src.ended} AS ended_ts,
             duration, billsec, disposition, cnum, cnam, dst, dstchannel, lastdata
-       FROM ${CDR_TABLE}
+       FROM ${src.table}
       WHERE calldate >= FROM_UNIXTIME(?)
-        AND dcontext = 'from-internal' AND lastapp = 'Dial'
+        AND dcontext = 'from-internal' AND lastapp = 'Dial' ${src.where}
       ORDER BY calldate ASC
       LIMIT ${MAX_ROWS}`, [from]);
   if (!rows.length) return { scanned: 0, queued: 0 };
-  if (rows.length >= MAX_ROWS) warn(`hit MAX_ROWS=${MAX_ROWS}; shorten lookback or raise the cap`);
+  if (rows.length >= MAX_ROWS) warn(`${src.id} hit MAX_ROWS=${MAX_ROWS}; shorten lookback or raise the cap`);
 
   const events = [];
   for (const r of rows) {
-    const ep = byTrunk.get(trunkOf(r.dstchannel));
-    if (ep) events.push(buildEvent(r, ep));
+    const ep = endpointFor(r);
+    if (ep) events.push(buildEvent(r, ep, src));
   }
   const maxTs = Math.max(...rows.map((r) => Number(r.cd_ts)));
 
@@ -138,7 +169,7 @@ async function pass(lookbackSec) {
          VALUES (?, ?, ?, ?, NOW())`, [ev.productId, ev.eventId, TYPE, ev.payload]);
       if (res.affectedRows === 1) ids.push(res.insertId);
     }
-    await c.query("UPDATE integration_checkpoint SET last_id = GREATEST(last_id, ?) WHERE name = ?", [maxTs, CP]);
+    await c.query("UPDATE integration_checkpoint SET last_id = GREATEST(last_id, ?) WHERE name = ?", [maxTs, src.cp]);
     return ids;
   });
 
@@ -148,17 +179,19 @@ async function pass(lookbackSec) {
 }
 
 export function startCdrPoller() {
-  let chain = Promise.resolve();
-  const run = (sec, label) => () => {
-    chain = chain
-      .then(async () => {
-        const r = await pass(sec);
-        if (r.queued) log(`${label}: scanned=${r.scanned} queued=${r.queued}`);
-      })
-      .catch((e) => warn(`${label} pass failed:`, e.message));
-  };
-  log(`starting table=${CDR_TABLE} fast=${FAST_LOOKBACK}s/${POLL_MS}ms deep=${DEEP_LOOKBACK}s/${DEEP_MS}ms`);
-  setInterval(run(FAST_LOOKBACK, "fast"), POLL_MS);
-  setInterval(run(DEEP_LOOKBACK, "deep"), DEEP_MS);
-  run(FAST_LOOKBACK, "fast")();
+  for (const src of SOURCES) { // separate chains: one PBX being down doesn't stall the other
+    let chain = Promise.resolve();
+    const run = (sec, label) => () => {
+      chain = chain
+        .then(async () => {
+          const r = await pass(src, sec);
+          if (r.queued) log(`${src.id} ${label}: scanned=${r.scanned} queued=${r.queued}`);
+        })
+        .catch((e) => warn(`${src.id} ${label} pass failed:`, e.message));
+    };
+    log(`starting ${src.id} fast=${FAST_LOOKBACK}s/${POLL_MS}ms deep=${DEEP_LOOKBACK}s/${DEEP_MS}ms`);
+    setInterval(run(FAST_LOOKBACK, "fast"), POLL_MS);
+    setInterval(run(DEEP_LOOKBACK, "deep"), DEEP_MS);
+    run(FAST_LOOKBACK, "fast")();
+  }
 }

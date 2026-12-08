@@ -37,7 +37,7 @@ export default function recordingsRoutes({ pool }) {
 
       // tenant check: a recording that belongs to another tenant is indistinguishable from a missing one
       const [[rec]] = await pool.query(
-        "SELECT id, call_id, rel_path, status FROM integration_recordings WHERE id = ? AND product_id = ? LIMIT 1",
+        "SELECT id, call_id, rel_path, status, server_id FROM integration_recordings WHERE id = ? AND product_id = ? LIMIT 1",
         [id, req.tenant],
       );
       if (!rec) return err(res, 404, "not_found", "Recording not found");
@@ -65,10 +65,10 @@ export default function recordingsRoutes({ pool }) {
         const file = mp3Path(id);
         if (!existsSync(file)) {
           let st;
-          try { st = await wavStat(rec.rel_path); }
+          try { st = await wavStat(rec.rel_path, rec.server_id); }
           catch (e) { console.error("[rec] stat failed:", e.message); return err(res, 502, "storage_unavailable", "Recording storage unreachable, retry"); }
           if (!st) return gone();
-          try { await ensureMp3(id, rec.rel_path); }
+          try { await ensureMp3(id, rec.rel_path, rec.server_id); }
           catch (e) {
             if (e.code === "busy") { res.set("Retry-After", "5"); return err(res, 503, "busy", "Transcoder busy, retry shortly"); }
             console.error("[rec] transcode failed:", e.message);
@@ -84,7 +84,7 @@ export default function recordingsRoutes({ pool }) {
 
       // ---- wav: stream from the PBX over SFTP, with Range
       let st;
-      try { st = await wavStat(rec.rel_path); }
+      try { st = await wavStat(rec.rel_path, rec.server_id); }
       catch (e) { console.error("[rec] stat failed:", e.message); return err(res, 502, "storage_unavailable", "Recording storage unreachable, retry"); }
       if (!st) return gone();
 
@@ -103,7 +103,7 @@ export default function recordingsRoutes({ pool }) {
       res.status(status).set("Content-Length", String(Math.max(end - start + 1, 0)));
       if (req.method === "HEAD" || size === 0) return res.end();
 
-      const stream = await openWav(rec.rel_path, { start, end });
+      const stream = await openWav(rec.rel_path, { start, end }, rec.server_id);
       res.on("close", () => stream.destroy());
       stream.on("error", (e) => { console.error("[rec] stream error:", e.message); res.destroy(e); });
       stream.pipe(res);

@@ -12,41 +12,47 @@ export const NAME_RE = /^[A-Za-z0-9._+-]{1,200}\.wav$/i;
 export const REL_RE = /^\d{4}\/\d{2}\/\d{2}\/[A-Za-z0-9._+-]{1,200}\.wav$/i;
 const pad = (n) => String(n).padStart(2, "0");
 
-let sftpP = null;
-function getSftp() {
-  if (sftpP) return sftpP;
-  sftpP = new Promise((resolve, reject) => {
+// env prefix + PBX UTC offset per source (read lazily, after .env is loaded)
+const server = (id) => id === "webphone"
+  ? { p: "REC2_SSH", offMin: 0 }
+  : { p: "REC_SSH", offMin: Number(process.env.REC_TZ_OFFSET_MIN ?? 180) };
+
+const conns = new Map();
+function getSftp(id = "main") {
+  if (conns.has(id)) return conns.get(id);
+  const { p } = server(id);
+  const promise = new Promise((resolve, reject) => {
     const c = new Client();
-    const reset = () => { sftpP = null; };
+    const reset = () => { conns.delete(id); };
     c.on("ready", () => c.sftp((err, s) => (err ? (reset(), reject(err)) : resolve(s))));
     c.on("error", (e) => { reset(); reject(e); });
     c.on("close", reset);
     c.connect({
-      host: process.env.REC_SSH_HOST, port: Number(process.env.REC_SSH_PORT || 22),
-      username: process.env.REC_SSH_USER, privateKey: readFileSync(process.env.REC_SSH_KEY),
+      host: process.env[`${p}_HOST`], port: Number(process.env[`${p}_PORT`] || 22),
+      username: process.env[`${p}_USER`], privateKey: readFileSync(process.env[`${p}_KEY`]),
       readyTimeout: 10000, keepaliveInterval: 15000,
     });
   });
-  return sftpP;
+  conns.set(id, promise);
+  return promise;
 }
 const stat = (s, p) => new Promise((res, rej) => s.stat(p, (e, st) => (e ? (e.code === 2 ? res(null) : rej(e)) : res(st))));
 
-function candidateDirs(name, startEpoch) {
+function candidateDirs(name, startEpoch, offMin) {
   const out = [];
   const m = /-(\d{4})(\d{2})(\d{2})-\d{6}-/.exec(name);       // date inside the filename = PBX-local call start
   if (m) out.push(`${m[1]}/${m[2]}/${m[3]}`);
-  const off = Number(process.env.REC_TZ_OFFSET_MIN ?? 180) * 60;
   for (const d of [0, -86400, 86400]) {                        // fallback: cdr calldate, +-1 day (midnight edge)
-    const t = new Date((startEpoch + off + d) * 1000);
+    const t = new Date((startEpoch + offMin * 60 + d) * 1000);
     out.push(`${t.getUTCFullYear()}/${pad(t.getUTCMonth() + 1)}/${pad(t.getUTCDate())}`);
   }
   return [...new Set(out)];
 }
 
-export async function locate(name, startEpoch) {
+export async function locate(name, startEpoch, serverId = "main") {
   if (!NAME_RE.test(name)) return null;
-  const s = await getSftp();
-  for (const dir of candidateDirs(name, startEpoch)) {
+  const s = await getSftp(serverId);
+  for (const dir of candidateDirs(name, startEpoch, server(serverId).offMin)) {
     const rel = `${dir}/${name}`;
     const st = await stat(s, `${BASE}/${rel}`);
     if (st) return { rel, size: Number(st.size), mtime: Number(st.mtime) };
@@ -54,19 +60,19 @@ export async function locate(name, startEpoch) {
   return null;
 }
 
-export async function wavStat(rel) {
+export async function wavStat(rel, serverId = "main") {
   if (!REL_RE.test(rel)) return null;
-  return stat(await getSftp(), `${BASE}/${rel}`);
+  return stat(await getSftp(serverId), `${BASE}/${rel}`);
 }
-export async function openWav(rel, range) {
+export async function openWav(rel, range, serverId = "main") {
   if (!REL_RE.test(rel)) throw new Error("bad path");
-  const s = await getSftp();
+  const s = await getSftp(serverId);
   return s.createReadStream(`${BASE}/${rel}`, range ? { start: range.start, end: range.end } : {});
 }
 
 export const mp3Path = (id) => join(CACHE, `${id}.mp3`);
 const inflight = new Map();
-export async function ensureMp3(id, rel) {
+export async function ensureMp3(id, rel, serverId = "main") {
   const out = mp3Path(id);
   if (existsSync(out)) return out;
   if (inflight.has(id)) return inflight.get(id);
@@ -74,7 +80,7 @@ export async function ensureMp3(id, rel) {
   mkdirSync(CACHE, { recursive: true });
   const p = (async () => {
     const tmp = `${out}.${process.pid}.tmp`;
-    const src = await openWav(rel);
+    const src = await openWav(rel, undefined, serverId);
     try {
       await new Promise((resolve, reject) => {
         const ff = spawn(FFMPEG, ["-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0",
